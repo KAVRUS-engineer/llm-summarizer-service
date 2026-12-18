@@ -1,5 +1,7 @@
 # LLM Summarizer Service
 
+[![CI](https://github.com/KAVRUS-engineer/llm-summarizer-service/actions/workflows/ci.yml/badge.svg)](https://github.com/KAVRUS-engineer/llm-summarizer-service/actions/workflows/ci.yml)
+
 Production-like сервис суммаризации текста на базе LLM (GigaChat от developers.sber.ru) с разделением слоёв,
 обработкой ошибок, fallback-режимом, кешем, структурированным логированием и CI.
 
