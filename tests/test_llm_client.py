@@ -4,6 +4,10 @@ GigaChatClient вызывает модульный httpx.post (без собст
 поэтому изоляция от сети — подмена app.llm.client.httpx.post через monkeypatch.
 Каждой заглушке прикрепляется httpx.Request: без него raise_for_status()
 на вручную созданном httpx.Response падает с RuntimeError.
+
+Тесты не зависят от окружения: api_key задаётся явно в каждом клиенте —
+на CI нет .env, и без этого клиент падал с «APP_LLM_API_KEY не задан»
+до первого запроса (баг CI #1).
 """
 import time
 
@@ -13,6 +17,8 @@ import pytest
 from app.config import get_settings
 from app.llm.client import GigaChatClient, LLMResponseError
 
+TEST_API_KEY = "test-key"  # значение не важно: запросы уходят в заглушки
+
 
 def chat_json(content: str) -> dict:
     return {"choices": [{"message": {"content": content}}]}
@@ -21,6 +27,7 @@ def chat_json(content: str) -> dict:
 def make_client(monkeypatch, handler) -> GigaChatClient:
     """Клиент без сети: oauth идёт в заглушку, chat/completions — в handler(url)."""
     client = GigaChatClient(get_settings())
+    client.api_key = TEST_API_KEY  # изоляция от окружения: ключ не берётся из .env
 
     def dispatcher(url, **kwargs):
         request = httpx.Request("POST", str(url))
@@ -119,6 +126,7 @@ def test_expires_at_in_milliseconds(monkeypatch):
 
     monkeypatch.setattr("app.llm.client.httpx.post", dispatcher)
     client = GigaChatClient(get_settings())
+    client.api_key = TEST_API_KEY  # изоляция от окружения: ключ не берётся из .env
     client._token = None
     client._token_exp = 0.0
 

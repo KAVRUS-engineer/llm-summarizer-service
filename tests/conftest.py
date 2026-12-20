@@ -7,6 +7,18 @@ from app.main import create_app
 from app.services.pipeline import SummarizationService
 
 
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    """Тесты не зависят от локального .env и системного окружения.
+
+    На CI файла .env нет: любой тест, тайно читающий APP_*-переменные,
+    падает там, но проходит локально. Фикстура выравнивает оба прогона.
+    """
+    monkeypatch.delenv("APP_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("APP_LLM_PROVIDER", raising=False)
+
+
 class StubClient(BaseLLMClient):
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
