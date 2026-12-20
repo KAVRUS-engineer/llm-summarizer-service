@@ -86,4 +86,4 @@ def get_settings() -> Settings:
     """
     env = os.getenv("APP_ENV", "dev").strip().lower()
     cls = ProdSettings if env == "prod" else DevSettings
-    return _validate(cls(_env_file=str(ENV_FILE) if ENV_FILE.exists() else None))
+    return _validate(cls())

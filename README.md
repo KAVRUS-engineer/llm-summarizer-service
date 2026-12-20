@@ -33,7 +33,7 @@ Linux/macOS:
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env                                 # при необходимости заполните APP_LLM_API_KEY
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m app.main
 ```
 
 Windows (PowerShell):
@@ -43,8 +43,11 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 copy .env.example .env                               # при необходимости заполните APP_LLM_API_KEY
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m app.main
 ```
+
+Хост и порт берутся из `APP_HOST`/`APP_PORT` (по умолчанию `0.0.0.0` и `8000`) —
+меняйте их в `.env`, не в команде запуска.
 
 Для разработки и запуска тестов дополнительно ставится dev-набор:
 
@@ -52,21 +55,21 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 pip install -r requirements-dev.txt
 ```
 
-(он включает прод-зависимости плюс pytest и ruff).
+(он включает прод-зависимости плюс pytest, ruff и mypy).
 
 Запуск в prod-режиме (по умолчанию провайдер gigachat):
 
 Linux/macOS:
 
 ```bash
-APP_ENV=prod uvicorn app.main:app --port 8000
+APP_ENV=prod python -m app.main
 ```
 
 Windows (PowerShell):
 
 ```powershell
-\$env:APP_ENV = "prod"
-uvicorn app.main:app --port 8000
+$env:APP_ENV = "prod"
+python -m app.main
 ```
 
 ## API
@@ -92,6 +95,15 @@ curl -X POST http://localhost:8000/api/v1/summarize \
 ```json
 {"summary": "Краткое резюме текста.", "source": "model", "cached": true, "model": "GigaChat"}
 ```
+
+### Поля ответа
+
+| Поле | Тип | Значение |
+|---|---|---|
+| `summary` | string \| null | Резюме текста. При ошибке модели — fallback-резюме |
+| `source` | string | `"model"` — ответ модели, `"fallback"` — экстрактивное резюме из исходного текста |
+| `cached` | boolean | `true`, если ответ получен из кеша |
+| `model` | string \| null | Имя модели (`"GigaChat"`). `null` при fallback |
 
 ### GET /health
 
@@ -157,6 +169,7 @@ Fallback при недоступности модели — HTTP 200, `source: "
 pip install -r requirements-dev.txt
 ruff check .
 pip check
+mypy app
 pytest -q
 ```
 
@@ -164,7 +177,7 @@ pytest -q
 monkeypatch `httpx.post`), реальный GigaChat из тестов не вызывается, ключ для прогона не нужен.
 
 CI (`.github/workflows/ci.yml`) на каждый push и PR: установка зависимостей из
-`requirements-dev.txt`, `pip check` (проверка совместимости версий), ruff, pytest.
+`requirements-dev.txt`, `pip check` (проверка совместимости версий), ruff, mypy (проверка типов), pytest.
 
 ## Безопасность
 
