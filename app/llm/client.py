@@ -16,26 +16,38 @@ class LLMError(Exception):
 
 
 class LLMUnavailableError(LLMError):
-    """Модель недоступна: сеть, таймаут, 5xx."""
+    """Модель временно недоступна: сеть, таймаут, 5xx, 429. Допускает ретраи."""
 
 
 class LLMResponseError(LLMError):
-    """Модель ответила некорректным ответом."""
+    """Некорректный или постоянный отказ: плохая структура ответа, 4xx, 401/403.
+    Повторять запрос бессмысленно — отдаем наверх сразу."""
 
 
 class BaseLLMClient(ABC):
     @abstractmethod
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, system: str, user: str, *, max_sentences: int | None = None) -> str:
         """Возвращает текст ответа модели или бросает LLMError."""
 
 
 class MockLLMClient(BaseLLMClient):
-    """Детерминированный клиент для разработки и тестов без ключа."""
+    """Детерминированный клиент для разработки и тестов без ключа.
 
-    def complete(self, system: str, user: str) -> str:
+    Соблюдает тот же контракт, что и реальная модель: не больше
+    max_sentences предложений. Лимит берется из запроса, настройка —
+    только дефолт, когда параметр не передан.
+    """
+
+    def __init__(self, max_sentences: int = 3) -> None:
+        self.max_sentences = max_sentences
+
+    def complete(self, system: str, user: str, *, max_sentences: int | None = None) -> str:
+        limit = max(1, max_sentences or self.max_sentences)
         body = user.split("\n\n", 1)[-1]
         sentences = [s.strip() for s in body.replace("\n", " ").split(".") if s.strip()]
-        return ". ".join(sentences[:3]) + ("." if sentences else "Пустой ввод.")
+        if not sentences:
+            return "Пустой ввод."
+        return ". ".join(sentences[:limit]) + "."
 
 
 class GigaChatClient(BaseLLMClient):
@@ -46,6 +58,7 @@ class GigaChatClient(BaseLLMClient):
         self.auth_url = settings.llm_auth_url
         self.api_key = settings.llm_api_key
         self.model = settings.llm_model
+        self.temperature = settings.llm_temperature
         self.timeout = settings.llm_timeout
         self.max_retries = settings.llm_max_retries
         self.verify_ssl = settings.llm_verify_ssl
@@ -55,27 +68,65 @@ class GigaChatClient(BaseLLMClient):
     def _ensure_token(self) -> None:
         if self._token and time.time() < self._token_exp - 60:
             return
-        resp = httpx.post(
-            self.auth_url,
-            headers={
-                "Authorization": f"Basic {self.api_key}",
-                "RqUID": str(uuid.uuid4()),
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            data={"scope": "GIGACHAT_API_PERS"},
-            verify=self.verify_ssl,
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        self._token = data["access_token"]
-        self._token_exp = data.get("expires_at", time.time() + 1800) / 1000
+        try:
+            resp = httpx.post(
+                self.auth_url,
+                headers={
+                    "Authorization": f"Basic {self.api_key}",
+                    "RqUID": str(uuid.uuid4()),
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                data={"scope": "GIGACHAT_API_PERS"},
+                verify=self.verify_ssl,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            # 4xx при получении токена — почти всегда проблема конфигурации,
+            # повторять бессмысленно.
+            if code >= 500:
+                raise LLMUnavailableError(f"OAuth HTTP {code}") from exc
+            raise LLMResponseError(f"OAuth HTTP {code}: проверьте APP_LLM_API_KEY") from exc
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise LLMUnavailableError(f"сетевая ошибка при получении токена: {exc}") from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LLMResponseError("некорректный ответ OAuth-сервера") from exc
 
-    def complete(self, system: str, user: str) -> str:
+        try:
+            access_token = data["access_token"]
+        except (KeyError, TypeError) as exc:
+            raise LLMResponseError("в ответе OAuth-сервера нет access_token") from exc
+
+        # expires_at приходит в миллисекундах; time.time() — в секундах.
+        # Дефолт тоже считаем в миллисекундах, чтобы делить один раз и единообразно.
+        expires_at_ms = data.get("expires_at") or (time.time() + 1800) * 1000
+        self._token = access_token
+        self._token_exp = expires_at_ms / 1000.0
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float:
+        """Читает заголовок Retry-After (секунды), если провайдер его прислал."""
+        raw = response.headers.get("Retry-After")
+        if raw is None:
+            return 0.0
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+
+    def complete(self, system: str, user: str, *, max_sentences: int | None = None) -> str:
+        # max_sentences у реальной модели закреплен промптом и enforce_sentence_limit
+        # в пайплайне; в клиенте параметр принимается ради единого интерфейса.
         if not self.api_key:
-            raise LLMUnavailableError("APP_LLM_API_KEY не задан")
-        last_error: Exception = LLMUnavailableError("неизвестная ошибка")
+            # Конфигурационная ошибка: ретраи не помогут.
+            raise LLMResponseError("APP_LLM_API_KEY не задан")
+
+        last_error: LLMError = LLMUnavailableError("неизвестная ошибка")
         for attempt in range(1, self.max_retries + 2):
+            resp: httpx.Response | None = None
+            retry_after = 0.0
             try:
                 self._ensure_token()
                 payload = {
@@ -84,7 +135,7 @@ class GigaChatClient(BaseLLMClient):
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
-                    "temperature": 0.3,
+                    "temperature": self.temperature,
                 }
                 resp = httpx.post(
                     f"{self.base_url}/chat/completions",
@@ -93,26 +144,58 @@ class GigaChatClient(BaseLLMClient):
                     verify=self.verify_ssl,
                     timeout=self.timeout,
                 )
+
                 if resp.status_code == 401:
+                    # Токен протух или отозван — сбрасываем и пробуем заново.
                     self._token = None
-                    raise LLMResponseError("требуется повторная авторизация")
-                resp.raise_for_status()
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                logger.info("model_response_received", extra={"attempts": attempt})
-                return content
-            except LLMResponseError as exc:
-                last_error = exc
+                    last_error = LLMUnavailableError("требуется повторная авторизация")
+                elif resp.status_code == 429:
+                    retry_after = self._retry_after(resp)
+                    last_error = LLMUnavailableError(
+                        f"HTTP 429 (Retry-After: {retry_after}s)"
+                    )
+                elif resp.status_code >= 500:
+                    last_error = LLMUnavailableError(f"HTTP {resp.status_code}")
+                else:
+                    # 4xx (кроме 429/401): неверные параметры или права — не повторяем.
+                    resp.raise_for_status()
+
+                    try:
+                        data = resp.json()
+                        content = data["choices"][0]["message"]["content"]
+                    except (KeyError, IndexError, TypeError) as exc:
+                        raise LLMResponseError(
+                            f"неожиданная структура ответа модели: {exc}"
+                        ) from exc
+                    except ValueError as exc:
+                        raise LLMResponseError("ответ модели — не JSON") from exc
+
+                    if not isinstance(content, str) or not content.strip():
+                        raise LLMResponseError("пустой ответ модели")
+
+                    logger.info("model_response_received", extra={"attempts": attempt})
+                    return content
+
+            except LLMResponseError:
+                # Постоянная ошибка — ретраи бессмысленны.
+                raise
             except httpx.HTTPStatusError as exc:
-                last_error = (
-                    LLMUnavailableError(f"HTTP {exc.response.status_code}")
-                    if exc.response.status_code >= 500
-                    else LLMResponseError(f"HTTP {exc.response.status_code}")
-                )
+                # 4xx (кроме 401/429, обработанных выше) — не ретраим.
+                # Ветку держим ВЫШЕ сетевых ошибок: HTTPStatusError — подкласс
+                # RequestError, и без этого блока 4xx попадал бы в ретраи.
+                raise LLMResponseError(
+                    f"HTTP {exc.response.status_code}: неверный запрос"
+                ) from exc
             except (httpx.TimeoutException, httpx.RequestError) as exc:
                 last_error = LLMUnavailableError(f"сетевая ошибка: {exc}")
+
             if attempt <= self.max_retries:
-                time.sleep(min(2 ** attempt, 8))  # экспоненциальный backoff
+                # Для 429 уважаем Retry-After, для остального — экспоненциальный backoff.
+                if retry_after > 0:
+                    time.sleep(min(retry_after, 30))
+                else:
+                    time.sleep(min(2 ** attempt, 8))
+
         raise last_error
 
 
@@ -120,5 +203,5 @@ def build_client(settings: Settings) -> BaseLLMClient:
     if settings.llm_provider == "gigachat":
         return GigaChatClient(settings)
     if settings.llm_provider == "mock":
-        return MockLLMClient()
+        return MockLLMClient(max_sentences=settings.llm_max_sentences)
     raise ValueError(f"Неизвестный APP_LLM_PROVIDER: {settings.llm_provider}")

@@ -7,9 +7,14 @@ import uuid
 
 from app.cache.simple_cache import TTLCache
 from app.config import Settings
+from app.context import request_id_var
 from app.llm.client import BaseLLMClient, LLMError
 from app.llm.prompt import PromptBuilder
-from app.postprocessing.cleaner import clean_summary, extractive_fallback
+from app.postprocessing.cleaner import (
+    clean_summary,
+    enforce_sentence_limit,
+    extractive_fallback,
+)
 
 logger = logging.getLogger("pipeline")
 
@@ -36,18 +41,31 @@ class SummarizationService:
             raise InvalidInputError("max_sentences должен быть от 1 до 10")
 
     @staticmethod
-    def _cache_key(text: str, max_sentences: int, model: str) -> str:
-        raw = json.dumps({"text": text, "max_sentences": max_sentences, "model": model},
-                         ensure_ascii=False, sort_keys=True)
+    def _cache_key(text: str, max_sentences: int, settings: Settings) -> str:
+        # В ключ включаем ВСЁ, что влияет на результат: провайдер, модель,
+        # параметры генерации. Иначе смена провайдера при той же модели
+        # отдаст закешированный ответ другой системы.
+        raw = json.dumps(
+            {
+                "text": text,
+                "max_sentences": max_sentences,
+                "provider": settings.llm_provider,
+                "model": settings.llm_model,
+                "temperature": settings.llm_temperature,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def summarize(self, text: str, max_sentences: int = 3) -> dict:
         rid = uuid.uuid4().hex[:8]
+        request_id_var.set(rid)
         logger.info("request_received", extra={"request_id": rid})
 
         self._validate(text, max_sentences)
 
-        key = self._cache_key(text, max_sentences, self.settings.llm_model)
+        key = self._cache_key(text, max_sentences, self.settings)
         cached = self.cache.get(key)
         if cached is not None:
             logger.info("cache_hit", extra={"request_id": rid, "cache": "hit"})
@@ -59,15 +77,22 @@ class SummarizationService:
 
         started = time.time()
         try:
-            raw = self.llm.complete(system, user)
-            summary = clean_summary(raw)
+            raw = self.llm.complete(system, user, max_sentences=max_sentences)
+            summary = enforce_sentence_limit(clean_summary(raw), max_sentences)
             source = "model"
-        except (LLMError, ValueError) as exc:  # сетевые ошибки, таймауты, пустой ответ модели
-            logger.error("llm_failed", extra={"request_id": rid, "error": f"{type(exc).__name__}: {exc}"})
+        except (LLMError, ValueError) as exc:
+            # Сетевые ошибки, таймауты, некорректные ответы модели, пустой результат.
+            logger.error(
+                "llm_failed",
+                extra={"request_id": rid, "error": f"{type(exc).__name__}: {exc}"},
+            )
             summary = extractive_fallback(text, max_sentences)
             source = "fallback"
         duration_ms = int((time.time() - started) * 1000)
-        logger.info("llm_completed", extra={"request_id": rid, "duration_ms": duration_ms, "source": source})
+        logger.info(
+            "llm_completed",
+            extra={"request_id": rid, "duration_ms": duration_ms, "source": source},
+        )
 
         result = {
             "summary": summary,

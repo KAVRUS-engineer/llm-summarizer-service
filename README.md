@@ -7,8 +7,8 @@ Production-like сервис суммаризации текста на базе
 
 ## Сценарий
 
-Пользователь отправляет текст (до 10 000 символов), сервис возвращает краткое резюме (1-10 предложений).
-Взаимодействие — HTTP API на FastAPI.
+Пользователь отправляет текст (до 10 000 символов), сервис возвращает краткое резюме (1-10 предложений,
+по умолчанию 3). Взаимодействие — HTTP API на FastAPI.
 
 ## Архитектура
 
@@ -18,7 +18,7 @@ Request -> api/routes.py (валидация, коды ответов)
         -> llm/prompt.py (system + user промпт)
         -> llm/client.py (вызов модели: GigaChat или Mock, таймауты, ретраи)
         -> postprocessing/cleaner.py (очистка ответа, экстрактивный fallback)
-        -> cache/simple_cache.py (кеш с TTL)
+        -> cache/simple_cache.py (кеш с TTL и LRU-вытеснением)
 ```
 
 - Ошибки разделены: валидация (422), недоступность модели (fallback, 200 + `source: "fallback"`), внутренняя ошибка (500).
@@ -46,6 +46,14 @@ copy .env.example .env                               # при необходим
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
+Для разработки и запуска тестов дополнительно ставится dev-набор:
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+(он включает прод-зависимости плюс pytest и ruff).
+
 Запуск в prod-режиме (по умолчанию провайдер gigachat):
 
 Linux/macOS:
@@ -57,11 +65,13 @@ APP_ENV=prod uvicorn app.main:app --port 8000
 Windows (PowerShell):
 
 ```powershell
-$env:APP_ENV = "prod"
+\$env:APP_ENV = "prod"
 uvicorn app.main:app --port 8000
 ```
 
-## Примеры запросов
+## API
+
+### POST /api/v1/summarize
 
 Успешный запрос:
 
@@ -83,10 +93,36 @@ curl -X POST http://localhost:8000/api/v1/summarize \
 {"summary": "Краткое резюме текста.", "source": "model", "cached": true, "model": "GigaChat"}
 ```
 
-Ошибка валидации (пустой или слишком короткий текст) — HTTP 422:
+### GET /health
 
 ```json
-{"detail": [{"loc": ["body", "text"], "msg": "String should have at least 10 characters", ...}]}
+{"status": "ok"}
+```
+
+Проверка живости для мониторинга и оркестратора.
+
+### Коды ответов
+
+| Код | Ситуация | Что в ответе |
+|-----|----------|--------------|
+| 200 | Успех или недоступность модели | `summary`, `source: "model"` или `"fallback"`, `cached`, `model` |
+| 422 | Ошибка валидации: нарушение бизнес-правил текста или структуры запроса | `detail` (формат зависит от типа ошибки, см. ниже) |
+| 500 | Непредвиденная ошибка | `{"detail": "internal error"}` |
+
+Ошибки валидации бывают двух видов:
+
+- **Бизнес-правила текста** (пустой/слишком короткий текст, превышение длины,
+  лимит предложений вне диапазона) — пайплайн возвращает `detail` строкой:
+
+```json
+{"detail": "Текст слишком короткий для суммаризации"}
+```
+
+- **Структурные ошибки схемы** (нет обязательного поля, неверный тип) —
+  pydantic-валидация FastAPI возвращает `detail` массивом:
+
+```json
+{"detail": [{"loc": ["body", "text"], "msg": "Field required", "type": "missing", ...}]}
 ```
 
 Fallback при недоступности модели — HTTP 200, `source: "fallback"` (возвращается экстрактивное резюме):
@@ -101,7 +137,7 @@ Fallback при недоступности модели — HTTP 200, `source: "
 |---|---|---|
 | APP_ENV | dev | Профиль: dev (mock-модель) / prod (gigachat) |
 | APP_HOST / APP_PORT | 0.0.0.0 / 8000 | Адрес и порт сервиса |
-| APP_LOG_LEVEL | INFO | Уровень логирования |
+| APP_LOG_LEVEL | INFO | Уровень логирования (в dev — DEBUG) |
 | APP_LLM_PROVIDER | mock | Провайдер: mock или gigachat |
 | APP_LLM_BASE_URL | https://gigachat.devices.sberbank.ru/api/v1 | Базовый URL GigaChat API |
 | APP_LLM_AUTH_URL | https://ngw.devices.sberbank.ru:9443/api/v2/oauth | URL OAuth-эндпоинта |
@@ -109,6 +145,8 @@ Fallback при недоступности модели — HTTP 200, `source: "
 | APP_LLM_MODEL | GigaChat | Имя модели |
 | APP_LLM_TIMEOUT | 30 | Таймаут запроса к модели, сек |
 | APP_LLM_MAX_RETRIES | 2 | Число повторов при сетевых ошибках |
+| APP_LLM_TEMPERATURE | 0.3 | Температура сэмплирования модели |
+| APP_LLM_MAX_SENTENCES | 3 | Дефолтный лимит предложений (используется и Mock-клиентом) |
 | APP_LLM_VERIFY_SSL | true | Проверка TLS-сертификата при вызовах GigaChat |
 | APP_CACHE_ENABLED / APP_CACHE_TTL | true / 300 | Кеш и время жизни записей, сек |
 | APP_MAX_TEXT_LEN | 10000 | Максимальная длина входного текста |
@@ -116,16 +154,27 @@ Fallback при недоступности модели — HTTP 200, `source: "
 ## Тесты и CI
 
 ```bash
+pip install -r requirements-dev.txt
 ruff check .
+pip check
 pytest -q
 ```
 
-CI (`.github/workflows/ci.yml`) устанавливает зависимости, запускает ruff и pytest на каждый push и PR.
+Тесты полностью изолированы от сети: LLM подменяется заглушками (MockLLMClient,
+monkeypatch `httpx.post`), реальный GigaChat из тестов не вызывается, ключ для прогона не нужен.
+
+CI (`.github/workflows/ci.yml`) на каждый push и PR: установка зависимостей из
+`requirements-dev.txt`, `pip check` (проверка совместимости версий), ruff, pytest.
 
 ## Безопасность
 
 - Ключ LLM задаётся только через `APP_LLM_API_KEY` в `.env`.
 - `.env` в `.gitignore`, в репозитории лежит только шаблон `.env.example`.
+- Пользовательский текст — недоверенный вход: оборачивается в ограничители, фальшивые
+  маркеры вырезаются, в system-промпте закреплено правило игнорировать инструкции внутри текста.
+- Конфигурация с самозащитой: в prod-профиле сервис откажется стартовать, если
+  `APP_LLM_PROVIDER=mock`, не задан `APP_LLM_API_KEY` или отключена проверка
+  TLS-сертификатов — небезопасные сочетания невозможны по построению.
 - Сертификаты GigaChat выпущены российским УЦ Минцифры, которого нет в стандартном хранилище доверия Python.
   Без дополнительных настроек вызовы к API падают с ошибкой `certificate verify failed`, и сервис уходит в fallback.
   Для локальной разработки допускается `APP_LLM_VERIFY_SSL=false`.

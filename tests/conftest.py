@@ -12,7 +12,7 @@ class StubClient(BaseLLMClient):
         self.fail = fail
         self.calls = 0
 
-    def complete(self, system: str, user: str) -> str:
+    def complete(self, system: str, user: str, *, max_sentences: int | None = None) -> str:
         self.calls += 1
         if self.fail:
             raise LLMUnavailableError("timeout")
@@ -25,7 +25,7 @@ def make_app():
         app = create_app()
         app.state.service = SummarizationService(
             llm=client,
-            cache=TTLCache(ttl=60),
+            cache=TTLCache(ttl=60, enabled=app.state.settings.cache_enabled),
             settings=app.state.settings,
         )
         return app, client
