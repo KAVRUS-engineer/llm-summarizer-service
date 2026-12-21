@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/KAVRUS-engineer/llm-summarizer-service/actions/workflows/ci.yml/badge.svg)](https://github.com/KAVRUS-engineer/llm-summarizer-service/actions/workflows/ci.yml)
 
-Production-like сервис суммаризации текста на базе LLM (GigaChat от developers.sber.ru) с разделением слоёв, обработкой ошибок, fallback-режимом, кешем, структурированным логированием, rate limiting и CI.
+Production-like сервис суммаризации текста на базе LLM (GigaChat от developers.sber.ru) с разделением слоёв, обработкой ошибок, fallback-режимом, кешем, структурированным логированием, rate limiting, CI и Docker-контейнеризацией.
 
-**Статус CI:** ✅ Все тесты проходят (27/27), линтеры (ruff, mypy) чистые.
+**Статус CI:** ✅ Все тесты проходят (27/27), линтеры (ruff, mypy) чистые, образ собирается.
 
 ---
 
@@ -84,6 +84,38 @@ $env:APP_ENV = "prod"
 python -m app.main
 ```
 
+## Запуск в Docker
+
+Образ собирается в два этапа (multi-stage build): на первом ставятся зависимости в виртуальное окружение, на втором в финальный образ попадают только готовое окружение и код. Контейнер работает от непривилегированного пользователя `appuser` (не root), содержит healthcheck по `GET /health` и не включает секреты: `.env` исключён из контекста сборки через `.dockerignore`.
+
+Сборка и запуск (из корня проекта):
+
+```bash
+docker build -t llm-summarizer .
+docker run --rm -p 8000:8000 --env-file .env llm-summarizer
+```
+
+Или через docker compose:
+
+```bash
+docker compose up --build      # запустить (флаг -d — в фоне)
+docker compose down            # остановить
+```
+
+Проверка после старта:
+
+```bash
+curl http://localhost:8000/health   # {"status":"ok"}
+```
+
+Все настройки передаются через переменные окружения: `--env-file .env` (или `env_file` в compose) подхватывает те же `APP_*`, что и при локальном запуске. Для быстрой проверки контейнера без ключа GigaChat запустите с mock-провайдером:
+
+```bash
+docker run --rm -p 8000:8000 -e APP_ENV=dev -e APP_LLM_PROVIDER=mock llm-summarizer
+```
+
+Примечание: если Docker Hub недоступен или скачивание образов прерывается по таймауту, добавьте зеркала в настройки Docker Engine (`registry-mirrors` в `daemon.json`) — например, `https://dockerhub.timeweb.cloud` и `https://mirror.gcr.io` — и перезапустите Docker.
+
 ## API
 
 ### POST /api/v1/summarize
@@ -133,7 +165,7 @@ curl -X POST http://localhost:8000/api/v1/summarize \
 {"status": "ok"}
 ```
 
-Проверка живости для мониторинга и оркестратора.
+Проверка живости для мониторинга и оркестратора. Тот же эндпоинт используется healthcheck'ом контейнера.
 
 ### GET /metrics
 
@@ -205,7 +237,10 @@ pytest -q
 
 Тесты полностью изолированы от сети: LLM подменяется заглушками (MockLLMClient, monkeypatch `httpx.post`), реальный GigaChat из тестов не вызывается, ключ для прогона не нужен.
 
-CI (`.github/workflows/ci.yml`) на каждый push и PR: установка зависимостей из `requirements-dev.txt`, `pip check` (проверка совместимости версий), ruff, mypy (проверка типов), pytest.
+CI (`.github/workflows/ci.yml`) запускается на каждый push и PR в `main` и состоит из двух параллельных job'ов:
+
+- **lint-and-test** — установка зависимостей из `requirements-dev.txt`, `pip check` (проверка совместимости версий), ruff, mypy (проверка типов), pytest.
+- **docker-build** — сборка Docker-образа (`push: false`, без публикации) со слоевым кешем `type=gha`. Страховка от тихой деградации Dockerfile: если обновление зависимостей сломает образ, это заметит CI так же громко, как падающий тест.
 
 ## Безопасность
 
@@ -213,4 +248,5 @@ CI (`.github/workflows/ci.yml`) на каждый push и PR: установка
 - `.env` в `.gitignore`, в репозитории лежит только шаблон `.env.example`.
 - Пользовательский текст — недоверенный вход: оборачивается в ограничители, фальшивые маркеры вырезаются, в system-промпте закреплено правило игнорировать инструкции внутри текста.
 - Конфигурация с самозащитой: в prod-профиле сервис откажется стартовать, если `APP_LLM_PROVIDER=mock`, не задан `APP_LLM_API_KEY` или отключена проверка TLS-сертификатов — небезопасные сочетания невозможны по построению.
+- Контейнер работает от непривилегированного пользователя (`appuser`), `.env` с секретами не попадает в образ — исключён через `.dockerignore`, секреты передаются только в рантайме через `--env-file`/`env_file`.
 - Сертификаты GigaChat выпущены российским УЦ Минцифры, которого нет в стандартном хранилище доверия Python. Без дополнительных настроек вызовы к API падают с ошибкой `certificate verify failed`, и сервис уходит в fallback. Для локальной разработки допускается `APP_LLM_VERIFY_SSL=false`. Для продакшна: установите сертификаты российского УЦ в системное хранилище доверия (либо укажите свой CA-бандл) и держите `APP_LLM_VERIFY_SSL=true` — отключённая проверка в prod недопустима.
