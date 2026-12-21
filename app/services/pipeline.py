@@ -10,6 +10,7 @@ from app.config import Settings
 from app.context import request_id_var
 from app.llm.client import BaseLLMClient, LLMError
 from app.llm.prompt import PromptBuilder
+from app.metrics import observe_llm, record_cache_event
 from app.postprocessing.cleaner import (
     clean_summary,
     enforce_sentence_limit,
@@ -67,6 +68,7 @@ class SummarizationService:
 
         key = self._cache_key(text, max_sentences, self.settings)
         cached = self.cache.get(key)
+        record_cache_event(cached is not None)
         if cached is not None:
             logger.info("cache_hit", extra={"request_id": rid, "cache": "hit"})
             return {**cached, "cached": True}
@@ -75,7 +77,7 @@ class SummarizationService:
         system, user = self.prompt.build(text, max_sentences)
         logger.info("prompt_built", extra={"request_id": rid})
 
-        started = time.time()
+        started = time.perf_counter()
         try:
             raw = self.llm.complete(system, user, max_sentences=max_sentences)
             summary = enforce_sentence_limit(clean_summary(raw), max_sentences)
@@ -88,7 +90,9 @@ class SummarizationService:
             )
             summary = extractive_fallback(text, max_sentences)
             source = "fallback"
-        duration_ms = int((time.time() - started) * 1000)
+        finally:
+            duration_ms = int((time.perf_counter() - started) * 1000)
+        observe_llm(time.perf_counter() - started)
         logger.info(
             "llm_completed",
             extra={"request_id": rid, "duration_ms": duration_ms, "source": source},

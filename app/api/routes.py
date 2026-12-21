@@ -4,6 +4,7 @@ import logging
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from app.rate_limit import limiter
 from app.services.pipeline import InvalidInputError
 from app.services.schemas import SummarizeRequest, SummarizeResponse
 
@@ -17,6 +18,7 @@ def health() -> dict:
 
 
 @router.post("/api/v1/summarize", response_model=SummarizeResponse)
+@limiter.limit("5/minute")
 def summarize(request: Request, payload: SummarizeRequest):
     service = request.app.state.service
     try:

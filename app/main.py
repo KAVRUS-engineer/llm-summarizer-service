@@ -1,13 +1,38 @@
 """Точка входа: python -m app.main (хост и порт — из APP_HOST/APP_PORT)."""
+import time
+
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from prometheus_client import make_asgi_app
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.routes import router
 from app.cache.simple_cache import TTLCache
 from app.config import get_settings
 from app.llm.client import build_client
 from app.logging_setup import setup_logging
+from app.metrics import REQUESTS_TOTAL
+from app.rate_limit import limiter
 from app.services.pipeline import SummarizationService
+
+
+class RequestMetricsMiddleware(BaseHTTPMiddleware):
+    """Счётчик всех HTTP-запросов по группам статусов (включая 429 от лимитера)."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        status = str(response.status_code)
+        bucket = (
+            "2xx" if status.startswith("2")
+            else "429" if status == "429"
+            else "4xx" if status.startswith("4")
+            else "5xx"
+        )
+        REQUESTS_TOTAL.labels(status=bucket).inc()
+        return response
 
 
 def create_app() -> FastAPI:
@@ -21,6 +46,19 @@ def create_app() -> FastAPI:
         cache=TTLCache(ttl=settings.cache_ttl, enabled=settings.cache_enabled),
         settings=settings,
     )
+
+    # --- Rate limiting ---
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
+
+    # --- Метрики Prometheus ---
+    app.mount("/metrics", make_asgi_app())
+
+    # Счётчик запросов по статусам — добавляем последним middleware,
+    # чтобы он «видел» итоговый статус ответа (в том числе 429)
+    app.add_middleware(RequestMetricsMiddleware)
+
     app.include_router(router)
     return app
 
