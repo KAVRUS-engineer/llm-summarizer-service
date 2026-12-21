@@ -1,5 +1,4 @@
 """Точка входа: python -m app.main (хост и порт — из APP_HOST/APP_PORT)."""
-import time
 
 import uvicorn
 from fastapi import FastAPI, Request

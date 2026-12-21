@@ -1,5 +1,4 @@
 # app/metrics.py
-import time
 
 from prometheus_client import Counter, Gauge, Histogram
 
