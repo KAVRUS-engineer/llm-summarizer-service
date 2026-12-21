@@ -2,8 +2,8 @@
 
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from prometheus_client import make_asgi_app
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -34,6 +34,17 @@ class RequestMetricsMiddleware(BaseHTTPMiddleware):
         return response
 
 
+async def rate_limit_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Обработчик 429 с сигнатурой, которую ждёт Starlette."""
+    if isinstance(exc, RateLimitExceeded):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None),
+        )
+    raise exc
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     setup_logging(settings.log_level)
@@ -48,7 +59,7 @@ def create_app() -> FastAPI:
 
     # --- Rate limiting ---
     app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_exception_handler(RateLimitExceeded, rate_limit_handler)
     app.add_middleware(SlowAPIMiddleware)
 
     # --- Метрики Prometheus ---

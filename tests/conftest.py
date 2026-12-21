@@ -4,7 +4,21 @@ from fastapi.testclient import TestClient
 from app.cache.simple_cache import TTLCache
 from app.llm.client import BaseLLMClient, LLMUnavailableError
 from app.main import create_app
+from app.rate_limit import limiter
 from app.services.pipeline import SummarizationService
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """Чистим хранилище slowapi до и после каждого теста.
+
+    Счётчики живут в памяти процесса, а все тесты ходят с одного адреса
+    (testclient), поэтому без сброса лимит «5 в минуту» срабатывает
+    на шестом POST и тесты получают 429 вместо 200.
+    """
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 @pytest.fixture(autouse=True)
