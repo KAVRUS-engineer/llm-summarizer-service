@@ -1,3 +1,7 @@
+# Copyright (c) 2026 KAVRUS-engineer. All rights reserved.
+# Licensed under PolyForm Noncommercial 1.0.0.
+# Commercial use requires written permission: 4080484@mail.ru
+
 """Точка входа: python -m app.main (хост и порт — из APP_HOST/APP_PORT)."""
 
 import uvicorn
